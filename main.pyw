@@ -23,6 +23,7 @@ kdw0724/webview-template의 설정 모달·동기화 로직을 Python GUI로 포
 """
 
 import base64
+import io
 import json
 import os
 import re
@@ -35,6 +36,7 @@ import urllib.request
 import webbrowser
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
+from threading import Lock
 from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 from pathlib import Path
@@ -192,12 +194,26 @@ def _norm_date(text):
         return ""
 
 
-def http_get(url):
-    req = urllib.request.Request(url, headers={
-        "User-Agent": "Mozilla/5.0 (compatible; pc-board-collector)",
-        "Accept-Language": "ko,en;q=0.8",
-    })
-    with urllib.request.urlopen(req, timeout=15) as r:
+BROWSER_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+              "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
+
+
+def _headers(referer=None, accept="text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"):
+    h = {"User-Agent": BROWSER_UA, "Accept": accept, "Accept-Language": "ko-KR,ko;q=0.9,en;q=0.8"}
+    if referer:
+        h["Referer"] = referer
+    return h
+
+
+def http_get_bytes(url, referer=None, limit=2_500_000, timeout=10):
+    req = urllib.request.Request(url, headers=_headers(referer, "image/*,*/*;q=0.8"))
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read(limit)
+
+
+def http_get(url, referer=None, timeout=15):
+    req = urllib.request.Request(url, headers=_headers(referer))
+    with urllib.request.urlopen(req, timeout=timeout) as r:
         raw = r.read(3_000_000)
         charset = r.headers.get_content_charset()
         final = r.geturl()
@@ -286,6 +302,91 @@ def collect_site(site):
     else:
         items = _parse_html(text, final)
     return items[:MAX_PER_SITE]
+
+
+_BAD_IMG = re.compile(r"(logo|icon|sprite|blank|pixel|spacer|btn|button|banner|/ads?/|loading|emoticon)", re.I)
+
+
+class _DetailParser(HTMLParser):
+    SKIP = ("script", "style", "noscript", "nav", "header", "footer", "aside", "svg", "iframe")
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.meta, self.imgs, self.all, self.art = {}, [], [], []
+        self.skip = self.in_art = 0
+
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        if tag == "meta":
+            k = (a.get("property") or a.get("name") or "").lower()
+            if k and a.get("content") and k not in self.meta:
+                self.meta[k] = a["content"].strip()
+        elif tag == "img" and not self.skip:
+            src = a.get("src") or a.get("data-src") or a.get("data-original")
+            if src:
+                self.imgs.append(src.strip())
+        if tag in ("article", "main"):
+            self.in_art += 1
+        if tag in self.SKIP:
+            self.skip += 1
+
+    def handle_endtag(self, tag):
+        if tag in ("article", "main"):
+            self.in_art = max(0, self.in_art - 1)
+        if tag in self.SKIP:
+            self.skip = max(0, self.skip - 1)
+
+    def handle_data(self, d):
+        t = d.strip()
+        if self.skip or not t:
+            return
+        self.all.append(t)
+        if self.in_art:
+            self.art.append(t)
+
+
+def _load_thumb(url, referer):
+    data = http_get_bytes(url, referer)
+    if HAS_PIL:
+        im = Image.open(io.BytesIO(data))
+        try:
+            im.draft("RGB", (480, 360))
+        except Exception:
+            pass
+        im = im.convert("RGB")
+        small, big = im.copy(), im.copy()
+        small.thumbnail((64, 48))
+        big.thumbnail((240, 180))
+        return {"small": small, "big": big}
+    return {"raw": data}
+
+
+def fetch_detail(item, referer):
+    """게시글 상세 페이지에서 썸네일(og:image/twitter:image/첫 img)과 본문 요약을 채운다."""
+    item.setdefault("summary", "")
+    item.setdefault("body", "")
+    item.setdefault("thumb", None)
+    try:
+        text, final = http_get(item["link"], referer, timeout=10)
+        p = _DetailParser()
+        p.feed(text)
+        body = " ".join(p.art) if len(" ".join(p.art)) >= 80 else " ".join(p.all)
+        body = " ".join(body.split())[:8000]
+        if len(body) < 30:
+            body = p.meta.get("og:description") or p.meta.get("description") or body
+        item["body"] = body
+        item["summary"] = body[:150] + ("…" if len(body) > 150 else "")
+        cands = [p.meta.get(k) for k in ("og:image", "twitter:image", "twitter:image:src")]
+        cands += [x for x in p.imgs if not x.startswith("data:") and not x.lower().split("?")[0].endswith(".svg")
+                  and not _BAD_IMG.search(x)]
+        for c in [c for c in cands if c][:4]:
+            try:
+                item["thumb"] = _load_thumb(urljoin(final, c), final)
+                break
+            except Exception:
+                continue
+    except Exception:
+        pass
 
 
 # ---------- GitHub Contents API 동기화 ----------
@@ -404,6 +505,13 @@ class GithubSync:
 
 import tkinter as tk
 from tkinter import ttk
+
+try:
+    from PIL import Image, ImageTk
+
+    HAS_PIL = True
+except ImportError:
+    HAS_PIL = False
 
 try:
     import customtkinter as ctk
@@ -611,7 +719,7 @@ class App:
                 pass
 
         self.root.title(f"{APP_TITLE} — {REPO_SLUG}")
-        self.root.geometry("1000x640")
+        self.root.geometry("1100x780")
         self.data = load_local_data()
         self._build_ui()
         self.root.after(200, self._auto_sync)
@@ -689,24 +797,44 @@ class App:
         except Exception:
             pass
         style.configure("Treeview", background=CARD, fieldbackground=CARD, foreground=TEXT,
-                        rowheight=26, borderwidth=0)
+                        rowheight=56, borderwidth=0)
         style.configure("Treeview.Heading", background=FIELD, foreground=TEXT, relief="flat")
         style.map("Treeview", background=[("selected", "#3b6ea5")])
+        self._blank = tk.PhotoImage(width=64, height=48)
+        self._blank.put(FIELD, to=(0, 0, 64, 48))
+        self._imgs, self.items = [], {}
+        detail = tk.Frame(right, bg=CARD)
+        detail.pack(side="bottom", fill="x", pady=(8, 0))
+        self.d_img = tk.Label(detail, text="이미지 없음", bg=CARD, fg=SUB, width=26, height=9)
+        self.d_img.pack(side="left", padx=8, pady=8)
+        info = tk.Frame(detail, bg=CARD)
+        info.pack(side="left", fill="both", expand=True, padx=(0, 8), pady=8)
+        self.d_title = tk.Label(info, text="게시글을 선택하면 상세 내용이 표시됩니다", bg=CARD, fg=TEXT,
+                                anchor="w", justify="left", wraplength=620, font=("", 11, "bold"))
+        self.d_title.pack(fill="x")
+        self.d_text = tk.Text(info, height=7, wrap="word", bg=FIELD, fg=TEXT, relief="flat", state="disabled")
+        self.d_text.pack(fill="both", expand=True, pady=4)
+        tk.Button(info, text="원문 열기", command=self._open_link, bg=FIELD, fg=TEXT,
+                  relief="flat").pack(anchor="e")
+
         wrap = tk.Frame(right, bg=BG)
         wrap.pack(fill="both", expand=True)
-        self.tree = ttk.Treeview(wrap, columns=("date", "link"), selectmode="browse")
+        self.tree = ttk.Treeview(wrap, columns=("summary", "date", "link"), selectmode="browse")
         self.tree.heading("#0", text="제목")
+        self.tree.heading("summary", text="본문 요약")
         self.tree.heading("date", text="날짜")
         self.tree.heading("link", text="링크")
-        self.tree.column("#0", width=420, anchor="w")
+        self.tree.column("#0", width=300, anchor="w")
+        self.tree.column("summary", width=320, anchor="w")
         self.tree.column("date", width=90, anchor="center", stretch=False)
-        self.tree.column("link", width=220, anchor="w")
+        self.tree.column("link", width=140, anchor="w")
         sb = ttk.Scrollbar(wrap, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=sb.set)
         self.tree.pack(side="left", fill="both", expand=True)
         sb.pack(side="right", fill="y")
         self.tree.bind("<Double-1>", self._open_link)
         self.tree.bind("<Return>", self._open_link)
+        self.tree.bind("<<TreeviewSelect>>", self._on_select)
         self._render_sites()
 
     def _render_sites(self):
@@ -784,21 +912,74 @@ class App:
             results = list(ex.map(one, targets))
         self.root.after(0, lambda: self._show_results(results))
 
-    def _show_results(self, results):
+        jobs = [(it, site["url"]) for site, items, _ in results for it in items]
+        done, lock = [0], Lock()
+
+        def det(job):
+            fetch_detail(*job)
+            with lock:
+                done[0] += 1
+                n = done[0]
+            self._set_status(f"상세 내용·썸네일 수집 중... {n}/{len(jobs)}")
+        if jobs:
+            with ThreadPoolExecutor(max_workers=8) as ex:
+                list(ex.map(det, jobs))
+        self.root.after(0, lambda: self._show_results(results, final=True))
+
+    def _photo(self, th, key):
+        try:
+            if th and HAS_PIL and key in th:
+                return ImageTk.PhotoImage(th[key])
+            if th and "raw" in th:
+                img = tk.PhotoImage(data=base64.b64encode(th["raw"]))
+                w, h = (64, 48) if key == "small" else (240, 180)
+                f = max(1, img.width() // w, img.height() // h)
+                return img.subsample(f) if f > 1 else img
+        except Exception:
+            pass
+        return self._blank if key == "small" else None
+
+    def _show_results(self, results, final=False):
         self.tree.delete(*self.tree.get_children())
+        self._imgs, self.items = [], {}
         total = 0
         for site, items, err in results:
             label = f"{site['name']} ({len(items)}건)" if not err else f"{site['name']} (오류)"
-            node = self.tree.insert("", "end", text=label, values=("", site["url"]), open=True)
+            node = self.tree.insert("", "end", text=label, values=("", "", site["url"]), open=True)
             if err:
-                self.tree.insert(node, "end", text=f"⚠ {err}", values=("", ""))
+                self.tree.insert(node, "end", text=f"⚠ {err}", values=("", "", ""))
             elif not items:
-                self.tree.insert(node, "end", text="게시글을 찾지 못했습니다", values=("", ""))
+                self.tree.insert(node, "end", text="게시글을 찾지 못했습니다", values=("", "", ""))
             for it in items:
-                self.tree.insert(node, "end", text=it["title"], values=(it["date"], it["link"]))
+                ph = self._photo(it.get("thumb"), "small")
+                self._imgs.append(ph)
+                iid = self.tree.insert(node, "end", text=it["title"], image=ph,
+                                       values=(it.get("summary", ""), it["date"], it["link"]))
+                self.items[iid] = it
             total += len(items)
-        self.count_label.configure(text=f"총 {total}건")
-        self._set_status("수집 완료")
+        note = "" if HAS_PIL else " (Pillow 미설치: PNG/GIF 썸네일만 표시, pip install pillow 권장)"
+        self.count_label.configure(text=f"총 {total}건{note}")
+        self._set_status("수집 완료" if final else "목록 수집 완료 — 상세 내용 수집 중...")
+
+    def _on_select(self, _event=None):
+        sel = self.tree.selection()
+        it = self.items.get(sel[0]) if sel else None
+        self.d_text.configure(state="normal")
+        self.d_text.delete("1.0", "end")
+        if not it:
+            self.d_title.configure(text="게시글을 선택하면 상세 내용이 표시됩니다")
+            self.d_img.configure(image="", text="이미지 없음", width=26, height=9)
+            self.d_text.configure(state="disabled")
+            return
+        self.d_title.configure(text=f"{it['title']}   {it['date']}")
+        self.d_text.insert("1.0", it.get("body") or "(본문을 가져오지 못했습니다 — '원문 열기'로 확인하세요)")
+        self.d_text.configure(state="disabled")
+        big = self._photo(it.get("thumb"), "big")
+        if big:
+            self._big = big
+            self.d_img.configure(image=big, text="", width=240, height=180)
+        else:
+            self.d_img.configure(image="", text="이미지 없음", width=26, height=9)
 
     def _open_link(self, _event=None):
         sel = self.tree.selection()
