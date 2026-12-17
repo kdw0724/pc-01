@@ -38,6 +38,7 @@ from concurrent.futures import ThreadPoolExecutor
 from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 from pathlib import Path
+import urllib.parse
 from urllib.parse import urljoin
 
 APP_TITLE = "PC Template"
@@ -303,8 +304,11 @@ class GithubSync:
         token = self._token()
         if not token:
             raise RuntimeError("토큰이 없습니다 (설정에서 입력하세요)")
-        url = f"https://api.github.com/repos/{owner_repo}/contents/{path}" if path \
-            else f"https://api.github.com/repos/{owner_repo}"
+        if path.startswith("/"):
+            url = f"https://api.github.com/repos/{owner_repo}{path}"
+        else:
+            url = f"https://api.github.com/repos/{owner_repo}/contents/{path}" if path \
+                else f"https://api.github.com/repos/{owner_repo}"
         data = json.dumps(body).encode("utf-8") if body is not None else None
         req = urllib.request.Request(url, data=data, method=method)
         req.add_header("Authorization", f"Bearer {token}")
@@ -328,6 +332,19 @@ class GithubSync:
         """JSON이 아닌 원본 텍스트 파일(예: main.pyw)을 그대로 읽는다."""
         j = self._request(owner_repo, path)
         return base64.b64decode(j["content"]).decode("utf-8")
+
+    def latest_branch(self, owner_repo):
+        """모든 브랜치 중 가장 최근에 커밋된 브랜치 이름을 반환."""
+        branches = self._request(owner_repo, "/branches?per_page=100")
+        best, best_date = None, ""
+        for b in branches:
+            c = self._request(owner_repo, f"/commits/{b['commit']['sha']}")
+            d = c["commit"]["committer"]["date"]
+            if d > best_date:
+                best, best_date = b["name"], d
+        if not best:
+            raise RuntimeError("브랜치를 찾지 못했습니다")
+        return best
 
     def _write(self, owner_repo, path, data, message="sync from pc-template"):
         sha = None
@@ -828,7 +845,8 @@ class App:
         self._set_status("업데이트 확인 중...")
         try:
             owner_repo = f"kdw0724/{REPO_SLUG}"
-            latest_src = self.sync.fetch_text(owner_repo, "main.pyw")
+            branch = self.sync.latest_branch(owner_repo)
+            latest_src = self.sync.fetch_text(owner_repo, f"main.pyw?ref={urllib.parse.quote(branch, safe='')}")
             if not latest_src.strip():
                 raise RuntimeError("빈 파일입니다")
             current_path = Path(__file__).resolve()
