@@ -25,13 +25,20 @@ kdw0724/webview-template의 설정 모달·동기화 로직을 Python GUI로 포
 import base64
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import threading
 import urllib.error
 import urllib.request
+import webbrowser
+import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
+from email.utils import parsedate_to_datetime
+from html.parser import HTMLParser
 from pathlib import Path
+from urllib.parse import urljoin
 
 APP_TITLE = "PC Template"
 VERSION = "2.2.0"
@@ -42,6 +49,9 @@ CONFIG_PATH = CONFIG_DIR / "config.json"
 # 이 템플릿으로 만든 모든 PC 앱이 함께 쓰는 공용 토큰 파일(사용자 홈 디렉터리, 이 PC 밖으로 나가지 않음).
 # 어느 한 앱에서 토큰을 입력·동기화하면 여기 저장되고, 다른 앱은 다음 실행 때 자동으로 읽어 쓴다.
 GLOBAL_CONFIG_PATH = Path.home() / ".kdw_global_config.json"
+# 이 앱 전용 데이터(사이트 목록·체크 상태): 로컬 사본 + 원격 data/<REPO_SLUG>/data.json 과 동기화
+DATA_PATH = CONFIG_DIR / "data" / REPO_SLUG / "data.json"
+MAX_PER_SITE = 50
 
 # ---------- 로컬 설정 (localStorage 대응, 이 PC 밖으로 나가지 않음) ----------
 
@@ -135,6 +145,146 @@ def send_telegram(text):
         urllib.request.urlopen(req, timeout=10)
     except Exception:
         pass
+
+
+# ---------- 앱 전용 데이터 (사이트 목록) ----------
+
+
+def load_local_data():
+    try:
+        d = json.loads(DATA_PATH.read_text("utf-8"))
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_local_data(data):
+    try:
+        DATA_PATH.parent.mkdir(parents=True, exist_ok=True)
+        DATA_PATH.write_text(json.dumps(data, ensure_ascii=False, indent=2), "utf-8")
+    except Exception:
+        pass
+
+
+# ---------- 게시글 수집 ----------
+
+_DATE_RE = re.compile(r"(20\d{2})\s*[-./년]\s*(\d{1,2})\s*[-./월]\s*(\d{1,2})")
+
+
+def _find_date(text):
+    m = _DATE_RE.search(text or "")
+    return f"{m.group(1)}-{int(m.group(2)):02d}-{int(m.group(3)):02d}" if m else ""
+
+
+def _norm_date(text):
+    text = (text or "").strip()
+    if not text:
+        return ""
+    d = _find_date(text)
+    if d:
+        return d
+    if re.match(r"20\d{2}-\d{2}-\d{2}", text):
+        return text[:10]
+    try:
+        return parsedate_to_datetime(text).strftime("%Y-%m-%d")
+    except Exception:
+        return ""
+
+
+def http_get(url):
+    req = urllib.request.Request(url, headers={
+        "User-Agent": "Mozilla/5.0 (compatible; pc-board-collector)",
+        "Accept-Language": "ko,en;q=0.8",
+    })
+    with urllib.request.urlopen(req, timeout=15) as r:
+        raw = r.read(3_000_000)
+        charset = r.headers.get_content_charset()
+        final = r.geturl()
+    for enc in (charset, "utf-8", "cp949"):
+        if enc:
+            try:
+                return raw.decode(enc), final
+            except Exception:
+                pass
+    return raw.decode("utf-8", "replace"), final
+
+
+def _parse_feed(text):
+    root = ET.fromstring(re.sub(r"^\s*<\?xml[^>]*\?>", "", text))
+    out = []
+    for el in root.iter():
+        if el.tag.rsplit("}", 1)[-1] not in ("item", "entry"):
+            continue
+        f = {"title": "", "link": "", "date": ""}
+        for c in el:
+            n = c.tag.rsplit("}", 1)[-1].lower()
+            if n == "title":
+                f["title"] = (c.text or "").strip()
+            elif n == "link" and not f["link"]:
+                f["link"] = (c.get("href") or c.text or "").strip()
+            elif n in ("pubdate", "published", "updated", "date") and not f["date"]:
+                f["date"] = _norm_date(c.text)
+        if f["title"] and f["link"]:
+            out.append(f)
+    return out
+
+
+class _LinkParser(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.tok, self.href, self.buf, self.skip = [], None, [], 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ("script", "style", "noscript"):
+            self.skip += 1
+        elif tag == "a":
+            self.href, self.buf = dict(attrs).get("href"), []
+
+    def handle_endtag(self, tag):
+        if tag in ("script", "style", "noscript"):
+            self.skip = max(0, self.skip - 1)
+        elif tag == "a" and self.href is not None:
+            self.tok.append(("a", self.href, " ".join("".join(self.buf).split())))
+            self.href = None
+
+    def handle_data(self, d):
+        if self.skip:
+            return
+        if self.href is not None:
+            self.buf.append(d)
+        elif d.strip():
+            self.tok.append(("t", d.strip()))
+
+
+def _parse_html(text, base):
+    p = _LinkParser()
+    p.feed(text)
+    tok, items, seen = p.tok, [], set()
+    for i, t in enumerate(tok):
+        if t[0] != "a":
+            continue
+        href, title = t[1].strip(), t[2]
+        if len(title) < 5 or href.startswith(("#", "javascript:", "mailto:", "tel:")):
+            continue
+        link = urljoin(base, href)
+        if link in seen:
+            continue
+        seen.add(link)
+        near = " ".join([title] + [x[1] for x in tok[max(0, i - 3):i + 4] if x[0] == "t"])
+        items.append({"title": title, "link": link, "date": _find_date(near)})
+    dated = [x for x in items if x["date"]]
+    return dated or [x for x in items if len(x["title"]) >= 10]
+
+
+def collect_site(site):
+    """사이트 하나에서 게시글(제목·날짜·링크) 목록을 수집. RSS/Atom이면 피드, 아니면 HTML 링크 분석."""
+    text, final = http_get(site["url"])
+    head = text.lstrip()[:500].lower()
+    if "<rss" in head or "<feed" in head or head.startswith("<?xml"):
+        items = _parse_feed(text)
+    else:
+        items = _parse_html(text, final)
+    return items[:MAX_PER_SITE]
 
 
 # ---------- GitHub Contents API 동기화 ----------
@@ -235,23 +385,24 @@ class GithubSync:
 
 # ---------- GUI ----------
 
+import tkinter as tk
+from tkinter import ttk
+
 try:
     import customtkinter as ctk
 
     HAS_CTK = True
 except ImportError:
     HAS_CTK = False
-    import tkinter as tk
-    from tkinter import ttk
 
 BG, CARD, FIELD, TEXT, SUB = "#141416", "#1e1e22", "#29292e", "#f3f1ee", "#a8a39d"
 
 
-def _entry(parent, textvariable, show=None):
+def _entry(parent, textvariable, show=None, width=None):
     if HAS_CTK:
-        return ctk.CTkEntry(parent, textvariable=textvariable, show=show or "", width=360)
+        return ctk.CTkEntry(parent, textvariable=textvariable, show=show or "", width=width or 360)
     e = tk.Entry(
-        parent, textvariable=textvariable, show=show or "", width=48,
+        parent, textvariable=textvariable, show=show or "", width=(width or 360) // 8,
         bg=FIELD, fg=TEXT, insertbackground=TEXT, relief="flat",
     )
     return e
@@ -443,7 +594,8 @@ class App:
                 pass
 
         self.root.title(f"{APP_TITLE} — {REPO_SLUG}")
-        self.root.geometry("720x480")
+        self.root.geometry("1000x640")
+        self.data = load_local_data()
         self._build_ui()
         self.root.after(200, self._auto_sync)
 
@@ -481,6 +633,162 @@ class App:
             self.status.pack(fill="x", padx=16, pady=(8, 0))
             self.body = tk.Frame(self.root, bg=BG)
             self.body.pack(fill="both", expand=True, padx=16, pady=16)
+        self._build_body()
+
+    # ---- 게시글 수집 화면 ----
+    def _sites(self):
+        return self.data.setdefault("sites", [])
+
+    def _mk_frame(self, parent, **kw):
+        if HAS_CTK:
+            return ctk.CTkFrame(parent, **kw)
+        return tk.Frame(parent, bg=kw.get("fg_color", BG) if kw.get("fg_color") != "transparent" else BG)
+
+    def _build_body(self):
+        left = self._mk_frame(self.body, fg_color=CARD)
+        left.pack(side="left", fill="y", padx=(0, 12))
+        _label(left, "수집 사이트").pack(anchor="w", padx=12, pady=(10, 4))
+        self.site_box = (ctk.CTkScrollableFrame(left, width=250, fg_color="transparent") if HAS_CTK
+                         else tk.Frame(left, bg=CARD, width=250))
+        self.site_box.pack(fill="both", expand=True, padx=4)
+        self.new_name, self.new_url = tk.StringVar(), tk.StringVar()
+        _label(left, "이름", sub=True).pack(anchor="w", padx=12)
+        _entry(left, self.new_name, width=250).pack(padx=12, pady=(0, 4))
+        _label(left, "주소 (URL / RSS)", sub=True).pack(anchor="w", padx=12)
+        _entry(left, self.new_url, width=250).pack(padx=12, pady=(0, 6))
+        _button(left, "사이트 추가", self._add_site).pack(padx=12, pady=(0, 12), anchor="e")
+
+        right = self._mk_frame(self.body, fg_color="transparent")
+        right.pack(side="left", fill="both", expand=True)
+        top = self._mk_frame(right, fg_color="transparent")
+        top.pack(fill="x", pady=(0, 8))
+        _button(top, "▶ 체크된 사이트 수집", self._collect).pack(side="left")
+        self.count_label = _label(top, "", sub=True)
+        self.count_label.pack(side="left", padx=12)
+
+        style = ttk.Style()
+        try:
+            style.theme_use("clam")
+        except Exception:
+            pass
+        style.configure("Treeview", background=CARD, fieldbackground=CARD, foreground=TEXT,
+                        rowheight=26, borderwidth=0)
+        style.configure("Treeview.Heading", background=FIELD, foreground=TEXT, relief="flat")
+        style.map("Treeview", background=[("selected", "#3b6ea5")])
+        wrap = tk.Frame(right, bg=BG)
+        wrap.pack(fill="both", expand=True)
+        self.tree = ttk.Treeview(wrap, columns=("date", "link"), selectmode="browse")
+        self.tree.heading("#0", text="제목")
+        self.tree.heading("date", text="날짜")
+        self.tree.heading("link", text="링크")
+        self.tree.column("#0", width=420, anchor="w")
+        self.tree.column("date", width=90, anchor="center", stretch=False)
+        self.tree.column("link", width=220, anchor="w")
+        sb = ttk.Scrollbar(wrap, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=sb.set)
+        self.tree.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        self.tree.bind("<Double-1>", self._open_link)
+        self.tree.bind("<Return>", self._open_link)
+        self._render_sites()
+
+    def _render_sites(self):
+        for w in list(self.site_box.winfo_children()):
+            w.destroy()
+        self._site_vars = []
+        for i, site in enumerate(self._sites()):
+            row = self._mk_frame(self.site_box, fg_color="transparent") if HAS_CTK \
+                else tk.Frame(self.site_box, bg=CARD)
+            row.pack(fill="x", pady=2)
+            var = tk.BooleanVar(value=bool(site.get("enabled", True)))
+            self._site_vars.append(var)
+            cmd = lambda i=i: self._toggle_site(i)
+            if HAS_CTK:
+                cb = ctk.CTkCheckBox(row, text=site["name"], variable=var, command=cmd, width=170)
+            else:
+                cb = tk.Checkbutton(row, text=site["name"], variable=var, command=cmd, bg=CARD, fg=TEXT,
+                                    selectcolor=FIELD, activebackground=CARD, activeforeground=TEXT,
+                                    anchor="w")
+            cb.pack(side="left", fill="x", expand=True)
+            _button(row, "삭제", lambda i=i: self._del_site(i)).pack(side="right")
+
+    def _persist(self):
+        save_local_data(self.data)
+        threading.Thread(target=self._push_worker, daemon=True).start()
+
+    def _push_worker(self):
+        try:
+            if get_token(self.config):
+                self.sync.sync_data(self.data)
+        except Exception as e:
+            self._set_status(f"원격 저장 실패(로컬에는 저장됨): {e}")
+
+    def _add_site(self):
+        name, url = self.new_name.get().strip(), self.new_url.get().strip()
+        if not url:
+            self._set_status("주소를 입력하세요")
+            return
+        if not re.match(r"^https?://", url, re.I):
+            url = "https://" + url
+        self._sites().append({"name": name or url, "url": url, "enabled": True})
+        self.new_name.set("")
+        self.new_url.set("")
+        self._persist()
+        self._render_sites()
+
+    def _del_site(self, i):
+        sites = self._sites()
+        if 0 <= i < len(sites):
+            sites.pop(i)
+            self._persist()
+            self._render_sites()
+
+    def _toggle_site(self, i):
+        sites = self._sites()
+        if 0 <= i < len(sites):
+            sites[i]["enabled"] = bool(self._site_vars[i].get())
+            self._persist()
+
+    def _collect(self):
+        targets = [s for s in self._sites() if s.get("enabled", True)]
+        if not targets:
+            self._set_status("체크된 사이트가 없습니다")
+            return
+        self._set_status(f"{len(targets)}개 사이트 수집 중...")
+        threading.Thread(target=self._collect_worker, args=(targets,), daemon=True).start()
+
+    def _collect_worker(self, targets):
+        def one(site):
+            try:
+                return site, collect_site(site), None
+            except Exception as e:
+                return site, [], str(e)
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            results = list(ex.map(one, targets))
+        self.root.after(0, lambda: self._show_results(results))
+
+    def _show_results(self, results):
+        self.tree.delete(*self.tree.get_children())
+        total = 0
+        for site, items, err in results:
+            label = f"{site['name']} ({len(items)}건)" if not err else f"{site['name']} (오류)"
+            node = self.tree.insert("", "end", text=label, values=("", site["url"]), open=True)
+            if err:
+                self.tree.insert(node, "end", text=f"⚠ {err}", values=("", ""))
+            elif not items:
+                self.tree.insert(node, "end", text="게시글을 찾지 못했습니다", values=("", ""))
+            for it in items:
+                self.tree.insert(node, "end", text=it["title"], values=(it["date"], it["link"]))
+            total += len(items)
+        self.count_label.configure(text=f"총 {total}건")
+        self._set_status("수집 완료")
+
+    def _open_link(self, _event=None):
+        sel = self.tree.selection()
+        if sel:
+            link = self.tree.set(sel[0], "link")
+            if link.startswith("http"):
+                webbrowser.open(link)
 
     def _set_status(self, text):
         self.root.after(0, lambda: self.status.configure(text=text))
@@ -498,7 +806,11 @@ class App:
     def _sync_worker(self):
         self._set_status("동기화 중...")
         try:
-            self.sync.sync_data({})
+            merged = self.sync.sync_data(self.data)
+            if merged != self.data:
+                self.data = merged
+                save_local_data(self.data)
+                self.root.after(0, self._render_sites)
             self._set_status("동기화 완료")
         except Exception as e:
             self._set_status(f"동기화 실패: {e}")
@@ -510,7 +822,7 @@ class App:
     def _refresh_worker(self):
         self._set_status("동기화 중...")
         try:
-            self.sync.sync_data({})
+            self.sync.sync_data(self.data)
         except Exception as e:
             self._set_status(f"동기화 실패: {e}")
         self._set_status("업데이트 확인 중...")
