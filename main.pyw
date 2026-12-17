@@ -293,9 +293,33 @@ def _parse_html(text, base):
     return dated or [x for x in items if len(x["title"]) >= 10]
 
 
+_KH_ITEM = re.compile(
+    r'<a[^>]*class="[^"]*kh-search-info-button[^"]*"[^>]*href="([^"]+)"[^>]*data-id="(\d+)"[^>]*>(.*?)</a>', re.S)
+
+
+def _parse_khentai(text, base):
+    """k-hentai.org 목록: 갤러리 링크(/r/ID), 배경이미지 썸네일, 카테고리 배지. 광고 칸은 링크가 없어 자동 제외."""
+    out = []
+    for href, gid, inner in _KH_ITEM.findall(text):
+        m = re.search(r"url\((https?://[^)\s]+)\)", inner)
+        if not m:
+            continue
+        cat = re.search(r'class="badge[^"]*"[^>]*>([^<]+)<', inner)
+        cat = cat.group(1).strip() if cat else ""
+        link = urljoin(base, href)
+        out.append({"title": f"[{cat}] #{gid}" if cat else f"#{gid}", "link": link, "date": "",
+                    "preset_thumb": m.group(1), "summary": cat,
+                    "body": f"카테고리: {cat}\n갤러리 번호: {gid}\n{link}"})
+    return out
+
+
 def collect_site(site):
     """사이트 하나에서 게시글(제목·날짜·링크) 목록을 수집. RSS/Atom이면 피드, 아니면 HTML 링크 분석."""
     text, final = http_get(site["url"])
+    if "k-hentai.org" in final:
+        items = _parse_khentai(text, final)
+        if items:
+            return items[:MAX_PER_SITE]
     head = text.lstrip()[:500].lower()
     if "<rss" in head or "<feed" in head or head.startswith("<?xml"):
         items = _parse_feed(text)
@@ -461,6 +485,13 @@ def fetch_detail(item, referer):
     item.setdefault("summary", "")
     item.setdefault("body", "")
     item["thumb"] = item["thumb_url"] = item["thumb_src"] = None
+    if item.get("preset_thumb"):
+        try:
+            item["thumb"] = _load_thumb(item["preset_thumb"], referer)
+            item["thumb_url"], item["thumb_src"] = item["preset_thumb"], "body"
+        except Exception:
+            pass
+        return
     try:
         text, final = http_get(item["link"], referer, timeout=10)
         p = _DetailParser()
