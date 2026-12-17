@@ -441,6 +441,21 @@ def _load_thumb(url, referer):
     return {"small": canvas, "big": big}
 
 
+_TAG_KEYS = "parody|character|female|male|artist|group|other|language|mixed|cosplayer"
+
+
+def _meta_summary(body):
+    """갤러리형 상세 페이지(페이지 수 + parody/character/female/other 태그)를 한 줄 요약으로 만든다."""
+    tags = re.findall(
+        rf"\b({_TAG_KEYS}):\s*(.+?)(?=\s+(?:{_TAG_KEYS}|gid):|\s+읽기|\s+Read\b|$)", body)
+    if not tags:
+        return ""
+    pg = re.search(r"(\d[\d,]*)\s*(?:페이지|pages?)", body, re.I)
+    parts = [f"{pg.group(1)}페이지"] if pg else []
+    parts += [f"{k}: {v.strip()}" for k, v in tags]
+    return " · ".join(parts)
+
+
 def fetch_detail(item, referer):
     """상세 페이지에서 본문 요약과 썸네일을 채운다. 썸네일 우선순위: 본문 컨테이너 img → og/twitter 이미지."""
     item.setdefault("summary", "")
@@ -455,7 +470,8 @@ def fetch_detail(item, referer):
         if len(body) < 30:
             body = p.meta.get("og:description") or p.meta.get("description") or body
         item["body"] = body
-        item["summary"] = body[:150] + ("…" if len(body) > 150 else "")
+        ms = _meta_summary(body) or body
+        item["summary"] = ms[:150] + ("…" if len(ms) > 150 else "")
         cands = [(u, "body") for u in p.body_imgs]
         for k in ("og:image", "twitter:image", "twitter:image:src"):
             u = p.meta.get(k)
