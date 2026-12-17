@@ -304,16 +304,47 @@ def collect_site(site):
     return items[:MAX_PER_SITE]
 
 
-_BAD_IMG = re.compile(r"(logo|icon|sprite|blank|pixel|spacer|btn|button|banner|/ads?/|loading|emoticon)", re.I)
+_BAD_IMG = re.compile(
+    r"(logo|banner|icon|button|btn|spinner|avatar|profile|emoji|emoticon|sprite|blank|pixel|spacer|loading|"
+    r"placeholder|noimage|no_image|adsense|doubleclick|googlead|(?<![a-z])ads?(?![a-z]))", re.I)
+_BODY_CLS = re.compile(r"(article|post|content|view|board|entry|body|detail|news|read|text|story)", re.I)
+_NOT_BODY = re.compile(r"(list|related|comment|reply|side|menu|nav|banner|popular|recommend|footer|header|widget|"
+                       r"(?<![a-z])ads?(?![a-z]))", re.I)
+_SKIP_TAGS = ("script", "style", "noscript", "nav", "header", "footer", "aside", "svg", "iframe")
+_PUSH_TAGS = _SKIP_TAGS + ("div", "section", "article", "main", "table", "td", "ul", "ol")
+_LAZY_ATTRS = ("data-src", "data-original", "data-lazy-src", "data-lazy", "data-origin", "data-url", "src")
+MIN_IMG = 100
+
+
+def _px(v):
+    m = re.match(r"\s*(\d+)", v or "")
+    return int(m.group(1)) if m else None
 
 
 class _DetailParser(HTMLParser):
-    SKIP = ("script", "style", "noscript", "nav", "header", "footer", "aside", "svg", "iframe")
+    """본문 컨테이너(article/post/content/view/board 등) 안의 텍스트·이미지를 따로 모은다."""
 
     def __init__(self):
         super().__init__(convert_charrefs=True)
-        self.meta, self.imgs, self.all, self.art = {}, [], [], []
-        self.skip = self.in_art = 0
+        self.meta, self.body_imgs, self.other_imgs, self.all, self.art = {}, [], [], [], []
+        self.stack, self.cnt, self.body_seen = [], {"body": 0, "skip": 0}, False
+
+    def _img(self, a):
+        url = next((a[k].strip() for k in _LAZY_ATTRS if a.get(k) and not a[k].strip().startswith("data:")), "")
+        if not url and a.get("srcset"):
+            url = a["srcset"].split(",")[0].split()[0]
+        if not url or url.lower().split("?")[0].endswith(".svg"):
+            return
+        w, h = _px(a.get("width")), _px(a.get("height"))
+        if (w is not None and w < MIN_IMG) or (h is not None and h < MIN_IMG):
+            return
+        if _BAD_IMG.search(" ".join([url, a.get("class", ""), a.get("id", ""), a.get("alt", "")])):
+            return
+        if self.cnt["skip"]:
+            return
+        lst = self.body_imgs if self.cnt["body"] else self.other_imgs
+        if url not in lst:
+            lst.append(url)
 
     def handle_starttag(self, tag, attrs):
         a = dict(attrs)
@@ -321,51 +352,100 @@ class _DetailParser(HTMLParser):
             k = (a.get("property") or a.get("name") or "").lower()
             if k and a.get("content") and k not in self.meta:
                 self.meta[k] = a["content"].strip()
-        elif tag == "img" and not self.skip:
-            src = a.get("src") or a.get("data-src") or a.get("data-original")
-            if src:
-                self.imgs.append(src.strip())
-        if tag in ("article", "main"):
-            self.in_art += 1
-        if tag in self.SKIP:
-            self.skip += 1
+            return
+        if tag == "img":
+            self._img(a)
+            return
+        if tag not in _PUSH_TAGS:
+            return
+        cls = f"{a.get('class', '')} {a.get('id', '')}"
+        kind = None
+        if tag in _SKIP_TAGS or (tag != "article" and tag != "main" and _NOT_BODY.search(cls)):
+            kind = "skip"
+        elif tag in ("article", "main") or (tag in ("div", "section", "td") and _BODY_CLS.search(cls)):
+            kind = "body"
+            self.body_seen = True
+        if kind:
+            self.cnt[kind] += 1
+        self.stack.append((tag, kind))
 
     def handle_endtag(self, tag):
-        if tag in ("article", "main"):
-            self.in_art = max(0, self.in_art - 1)
-        if tag in self.SKIP:
-            self.skip = max(0, self.skip - 1)
+        for i in range(len(self.stack) - 1, -1, -1):
+            if self.stack[i][0] == tag:
+                for _, k in self.stack[i:]:
+                    if k:
+                        self.cnt[k] -= 1
+                del self.stack[i:]
+                break
 
     def handle_data(self, d):
         t = d.strip()
-        if self.skip or not t:
+        if self.cnt["skip"] or not t:
             return
         self.all.append(t)
-        if self.in_art:
+        if self.cnt["body"]:
             self.art.append(t)
 
 
+def _img_size(b):
+    """PNG/GIF/JPEG 헤더에서 (가로, 세로)를 읽는다. 모르면 None."""
+    try:
+        if b[:8] == b"\x89PNG\r\n\x1a\n":
+            return int.from_bytes(b[16:20], "big"), int.from_bytes(b[20:24], "big")
+        if b[:6] in (b"GIF87a", b"GIF89a"):
+            return int.from_bytes(b[6:8], "little"), int.from_bytes(b[8:10], "little")
+        if b[:2] == b"\xff\xd8":
+            i = 2
+            while i + 9 < len(b):
+                if b[i] != 0xFF:
+                    i += 1
+                    continue
+                m = b[i + 1]
+                if m == 0xFF:
+                    i += 1
+                elif m in (0xD8, 0x01) or 0xD0 <= m <= 0xD7:
+                    i += 2
+                elif 0xC0 <= m <= 0xCF and m not in (0xC4, 0xC8, 0xCC):
+                    return int.from_bytes(b[i + 7:i + 9], "big"), int.from_bytes(b[i + 5:i + 7], "big")
+                else:
+                    i += 2 + int.from_bytes(b[i + 2:i + 4], "big")
+    except Exception:
+        pass
+    return None
+
+
+THUMB_W, THUMB_H = 96, 72
+
+
 def _load_thumb(url, referer):
+    """Referer+브라우저 UA로 이미지를 받아 실제 크기가 100px 미만이면 거부한다."""
     data = http_get_bytes(url, referer)
-    if HAS_PIL:
-        im = Image.open(io.BytesIO(data))
-        try:
-            im.draft("RGB", (480, 360))
-        except Exception:
-            pass
-        im = im.convert("RGB")
-        small, big = im.copy(), im.copy()
-        small.thumbnail((64, 48))
-        big.thumbnail((240, 180))
-        return {"small": small, "big": big}
-    return {"raw": data}
+    size = _img_size(data)
+    if size is None and HAS_PIL:
+        size = Image.open(io.BytesIO(data)).size
+    if size and min(size) < MIN_IMG:
+        raise ValueError("too small")
+    if not HAS_PIL:
+        return {"raw": data}
+    im = Image.open(io.BytesIO(data))
+    try:
+        im.draft("RGB", (480, 360))
+    except Exception:
+        pass
+    im = im.convert("RGB")
+    small, big = im.copy(), im.copy()
+    small.thumbnail((THUMB_W, THUMB_H))
+    canvas = Image.new("RGB", (THUMB_W, THUMB_H), (41, 41, 46))
+    canvas.paste(small, ((THUMB_W - small.width) // 2, (THUMB_H - small.height) // 2))
+    big.thumbnail((240, 180))
+    return {"small": canvas, "big": big}
 
 
 def fetch_detail(item, referer):
-    """게시글 상세 페이지에서 썸네일(og:image/twitter:image/첫 img)과 본문 요약을 채운다."""
+    """상세 페이지에서 본문 요약과 썸네일을 채운다. 썸네일 우선순위: 본문 컨테이너 img → og/twitter 이미지."""
     item.setdefault("summary", "")
     item.setdefault("body", "")
-    item.setdefault("thumb", None)
+    item["thumb"] = item["thumb_url"] = item["thumb_src"] = None
     try:
         text, final = http_get(item["link"], referer, timeout=10)
         p = _DetailParser()
@@ -376,17 +456,41 @@ def fetch_detail(item, referer):
             body = p.meta.get("og:description") or p.meta.get("description") or body
         item["body"] = body
         item["summary"] = body[:150] + ("…" if len(body) > 150 else "")
-        cands = [p.meta.get(k) for k in ("og:image", "twitter:image", "twitter:image:src")]
-        cands += [x for x in p.imgs if not x.startswith("data:") and not x.lower().split("?")[0].endswith(".svg")
-                  and not _BAD_IMG.search(x)]
-        for c in [c for c in cands if c][:4]:
+        cands = [(u, "body") for u in p.body_imgs]
+        for k in ("og:image", "twitter:image", "twitter:image:src"):
+            u = p.meta.get(k)
+            if u and not _BAD_IMG.search(u):
+                cands.append((u, "og"))
+        if not p.body_seen:
+            cands += [(u, "other") for u in p.other_imgs]
+        tried = 0
+        for u, src in cands:
+            full = urljoin(final, u)
+            if not full.startswith(("http://", "https://")):
+                continue
+            if tried >= 6:
+                break
+            tried += 1
             try:
-                item["thumb"] = _load_thumb(urljoin(final, c), final)
+                item["thumb"] = _load_thumb(full, final)
+                item["thumb_url"], item["thumb_src"] = full, src
                 break
             except Exception:
                 continue
     except Exception:
         pass
+
+
+def drop_site_defaults(items):
+    """여러 게시글에 반복되는 같은 이미지(사이트 기본 대표이미지·공통 배너)는 썸네일에서 뺀다."""
+    cnt = {}
+    for it in items:
+        if it.get("thumb_url"):
+            cnt[it["thumb_url"]] = cnt.get(it["thumb_url"], 0) + 1
+    for it in items:
+        u = it.get("thumb_url")
+        if u and ((it["thumb_src"] == "og" and cnt[u] >= 2) or cnt[u] >= 3):
+            it["thumb"] = it["thumb_url"] = None
 
 
 # ---------- GitHub Contents API 동기화 ----------
@@ -797,11 +901,11 @@ class App:
         except Exception:
             pass
         style.configure("Treeview", background=CARD, fieldbackground=CARD, foreground=TEXT,
-                        rowheight=56, borderwidth=0)
+                        rowheight=80, borderwidth=0)
         style.configure("Treeview.Heading", background=FIELD, foreground=TEXT, relief="flat")
         style.map("Treeview", background=[("selected", "#3b6ea5")])
-        self._blank = tk.PhotoImage(width=64, height=48)
-        self._blank.put(FIELD, to=(0, 0, 64, 48))
+        self._blank = tk.PhotoImage(width=THUMB_W, height=THUMB_H)
+        self._blank.put(FIELD, to=(0, 0, THUMB_W, THUMB_H))
         self._imgs, self.items = [], {}
         detail = tk.Frame(right, bg=CARD)
         detail.pack(side="bottom", fill="x", pady=(8, 0))
@@ -824,7 +928,7 @@ class App:
         self.tree.heading("summary", text="본문 요약")
         self.tree.heading("date", text="날짜")
         self.tree.heading("link", text="링크")
-        self.tree.column("#0", width=300, anchor="w")
+        self.tree.column("#0", width=400, anchor="w")
         self.tree.column("summary", width=320, anchor="w")
         self.tree.column("date", width=90, anchor="center", stretch=False)
         self.tree.column("link", width=140, anchor="w")
@@ -924,6 +1028,8 @@ class App:
         if jobs:
             with ThreadPoolExecutor(max_workers=8) as ex:
                 list(ex.map(det, jobs))
+        for _, items, _ in results:
+            drop_site_defaults(items)
         self.root.after(0, lambda: self._show_results(results, final=True))
 
     def _photo(self, th, key):
@@ -932,7 +1038,7 @@ class App:
                 return ImageTk.PhotoImage(th[key])
             if th and "raw" in th:
                 img = tk.PhotoImage(data=base64.b64encode(th["raw"]))
-                w, h = (64, 48) if key == "small" else (240, 180)
+                w, h = (THUMB_W, THUMB_H) if key == "small" else (240, 180)
                 f = max(1, img.width() // w, img.height() // h)
                 return img.subsample(f) if f > 1 else img
         except Exception:
