@@ -455,7 +455,6 @@ def fetch_detail(item, referer):
         if len(body) < 30:
             body = p.meta.get("og:description") or p.meta.get("description") or body
         item["body"] = body
-        item["images"] = [urljoin(final, u) for u in p.body_imgs][:60]
         item["summary"] = body[:150] + ("…" if len(body) > 150 else "")
         cands = [(u, "body") for u in p.body_imgs]
         for k in ("og:image", "twitter:image", "twitter:image:src"):
@@ -480,33 +479,6 @@ def fetch_detail(item, referer):
                 continue
     except Exception:
         pass
-
-
-def download_images(item, dest, progress=None):
-    """게시글의 본문 이미지를 Referer+브라우저 UA로 받아 dest 폴더에 순번대로 저장. 저장 개수 반환."""
-    urls = item.get("images") or ([item["thumb_url"]] if item.get("thumb_url") else [])
-    dest.mkdir(parents=True, exist_ok=True)
-
-    def one(arg):
-        i, url = arg
-        try:
-            data = http_get_bytes(url, item["link"], limit=20_000_000, timeout=20)
-            size = _img_size(data)
-            if size and min(size) < MIN_IMG:
-                return 0
-            ext = ".png" if data[:4] == b"\x89PNG" else ".gif" if data[:3] == b"GIF" else \
-                ".webp" if data[8:12] == b"WEBP" else ".jpg"
-            (dest / f"{i:03d}{ext}").write_bytes(data)
-            return 1
-        except Exception:
-            return 0
-    saved = 0
-    with ThreadPoolExecutor(max_workers=6) as ex:
-        for n in ex.map(one, enumerate(urls, 1)):
-            saved += n
-            if progress:
-                progress(saved, len(urls))
-    return saved
 
 
 def drop_site_defaults(items):
@@ -952,12 +924,8 @@ class App:
         self.d_title.pack(fill="x")
         self.d_text = tk.Text(info, height=7, wrap="word", bg=FIELD, fg=TEXT, relief="flat", state="disabled")
         self.d_text.pack(fill="both", expand=True, pady=4)
-        btns = tk.Frame(info, bg=CARD)
-        btns.pack(anchor="e")
-        tk.Button(btns, text="이미지 저장", command=self._save_images, bg=FIELD, fg=TEXT,
-                  relief="flat").pack(side="left", padx=6)
-        tk.Button(btns, text="원문 열기", command=self._open_link, bg=FIELD, fg=TEXT,
-                  relief="flat").pack(side="left")
+        tk.Button(info, text="원문 열기", command=self._open_link, bg=FIELD, fg=TEXT,
+                  relief="flat").pack(anchor="e")
 
         wrap = tk.Frame(right, bg=BG)
         wrap.pack(fill="both", expand=True)
@@ -1047,10 +1015,7 @@ class App:
     def _collect_worker(self, targets):
         def one(site):
             try:
-                items = collect_site(site)
-                for it in items:
-                    it["site"] = site["name"]
-                return site, items, None
+                return site, collect_site(site), None
             except Exception as e:
                 return site, [], str(e)
         with ThreadPoolExecutor(max_workers=4) as ex:
@@ -1127,20 +1092,6 @@ class App:
             self.d_img.configure(image=big, text="", width=240, height=180)
         else:
             self.d_img.configure(image="", text="이미지 없음", width=26, height=9)
-
-    def _save_images(self):
-        sel = self.tree.selection()
-        it = self.items.get(sel[0]) if sel else None
-        if not it:
-            self._set_status("저장할 게시글을 선택하세요")
-            return
-        safe = lambda t: re.sub(r'[\\/:*?"<>|\r\n]+', "_", t).strip()[:60] or "untitled"
-        dest = Path.home() / "Downloads" / "pc-01" / safe(it.get("site", "site")) / safe(it["title"])
-
-        def work():
-            n = download_images(it, dest, lambda d, t: self._set_status(f"이미지 저장 중... {d}/{t}"))
-            self._set_status(f"이미지 {n}장 저장 완료: {dest}")
-        threading.Thread(target=work, daemon=True).start()
 
     def _open_link(self, _event=None):
         sel = self.tree.selection()
