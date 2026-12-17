@@ -313,18 +313,53 @@ def _parse_khentai(text, base):
     return out
 
 
-def collect_site(site):
-    """사이트 하나에서 게시글(제목·날짜·링크) 목록을 수집. RSS/Atom이면 피드, 아니면 HTML 링크 분석."""
-    text, final = http_get(site["url"])
+_render_lock = Lock()
+
+
+def render_html(url):
+    """자바스크립트로 목록을 그리는 사이트용: Playwright(헤드리스 Chromium)로 렌더링된 HTML을 가져온다."""
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        raise RuntimeError("이 사이트는 자바스크립트로 목록을 그립니다. "
+                           "pip install playwright 후 playwright install chromium 을 실행하세요")
+    with _render_lock, sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True)
+        try:
+            page = browser.new_context(user_agent=BROWSER_UA, locale="ko-KR").new_page()
+            page.goto(url, wait_until="domcontentloaded", timeout=30000)
+            try:
+                page.wait_for_load_state("networkidle", timeout=15000)
+            except Exception:
+                pass
+            return page.content(), page.url
+        finally:
+            browser.close()
+
+
+def _same_site(link, base):
+    h1, h2 = urllib.parse.urlparse(link).netloc.lower(), urllib.parse.urlparse(base).netloc.lower()
+    return h1.split(".")[-2:] == h2.split(".")[-2:]
+
+
+def _parse_any(text, final):
+    head = text.lstrip()[:500].lower()
+    if "<rss" in head or "<feed" in head or head.startswith("<?xml"):
+        return _parse_feed(text)
     if "k-hentai.org" in final:
         items = _parse_khentai(text, final)
         if items:
-            return items[:MAX_PER_SITE]
-    head = text.lstrip()[:500].lower()
-    if "<rss" in head or "<feed" in head or head.startswith("<?xml"):
-        items = _parse_feed(text)
-    else:
-        items = _parse_html(text, final)
+            return items
+    return [x for x in _parse_html(text, final) if _same_site(x["link"], final)]
+
+
+def collect_site(site):
+    """사이트 하나에서 게시글(제목·날짜·링크) 목록을 수집. 정적 HTML에 없으면 브라우저 렌더링으로 재시도."""
+    text, final = http_get(site["url"])
+    items = _parse_any(text, final)
+    if not items:
+        text, final = render_html(site["url"])
+        items = _parse_any(text, final)
     return items[:MAX_PER_SITE]
 
 
