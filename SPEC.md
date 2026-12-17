@@ -1,4 +1,4 @@
-# SPEC (프로젝트 지도) — pc-template v1.0 (순수 PC 데스크톱 전용)
+# SPEC (프로젝트 지도) — pc-01 (pc-template v1.0, 순수 PC 데스크톱 전용)
 완료 단계: [v1.0 완료] 단일 파일 GUI 뼈대 + my-secrets 동기화 모듈
 
 ## 파일 역할
@@ -10,7 +10,7 @@
 - get_token(): 환경변수 GITHUB_TOKEN/GH_TOKEN → config.json 저장값 → `gh auth token`(gh CLI) 순서로 토큰을 찾는다
 - GithubSync: REPO_SLUG(실행 폴더명) 기준으로 kdw0724/my-secrets의
   - secrets.json(공용 키) read_secrets()/write_secrets()
-  - data/<REPO_SLUG>/data.json(앱 전용) read_data()/write_data()/sync_data() (로컬 우선 병합)
+  - data/pc-01/data.json(앱 전용) read_data()/write_data()/sync_data() (로컬 우선 병합)
   모두 백그라운드 스레드에서 실행해 GUI를 막지 않는다
 - config.json: 사용자 PC의 `%APPDATA%/pc-template-apps/<REPO_SLUG>/config.json`에 토큰/저장소 override 저장(저장소에는 커밋되지 않음)
 - SettingsDialog: 토큰/연동 저장소 주소 입력 팝업(설정 메뉴 또는 ⚙ 버튼)
