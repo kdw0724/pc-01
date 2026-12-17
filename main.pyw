@@ -735,20 +735,23 @@ def _button(parent, text, command):
 class SettingsWindow:
     """비공개 저장소 동기화 / 암호키 / 백업 — webview-template 설정 모달과 동일한 3섹션."""
 
-    def __init__(self, parent, config, sync: GithubSync, on_change):
+    def __init__(self, parent, config, sync: GithubSync, on_change, app=None):
         self.config = config
         self.sync = sync
         self.on_change = on_change
+        self.app = app
 
         self.win = ctk.CTkToplevel(parent) if HAS_CTK else tk.Toplevel(parent)
         self.win.title("설정")
-        self.win.geometry("460x620")
+        self.win.geometry("460x900")
         if not HAS_CTK:
             self.win.configure(bg=BG)
         self.win.grab_set()
 
         self._section_sync()
         self._section_secrets()
+        if self.app:
+            self._section_sites()
         self._section_backup()
 
     def _frame(self, title):
@@ -843,6 +846,39 @@ class SettingsWindow:
         save_config(self.config)
         self._reload_secret_list()
         self.on_change()
+
+    # ---- 수집 사이트 추가/삭제 ----
+    def _section_sites(self):
+        f = self._frame("수집 사이트 (추가·삭제)")
+        self.site_frame = f
+        self._reload_sites()
+        form = (ctk.CTkFrame(f, fg_color="transparent") if HAS_CTK else tk.Frame(f, bg=CARD))
+        form.pack(fill="x", padx=14, pady=(4, 14))
+        self.site_form = form
+        _entry(form, self.app.new_name, width=110).pack(side="left", padx=(0, 6))
+        _entry(form, self.app.new_url, width=170).pack(side="left", padx=(0, 6))
+        _button(form, "추가", self._add_site).pack(side="left")
+
+    def _reload_sites(self):
+        for c in list(self.site_frame.winfo_children()):
+            if getattr(c, "_is_site_row", False):
+                c.destroy()
+        kw = {"before": self.site_form} if hasattr(self, "site_form") else {}
+        for i, st in enumerate(self.app._sites()):
+            row = (ctk.CTkFrame(self.site_frame, fg_color="transparent") if HAS_CTK
+                   else tk.Frame(self.site_frame, bg=CARD))
+            row._is_site_row = True
+            row.pack(fill="x", padx=14, pady=2, **kw)
+            _label(row, st["name"]).pack(side="left")
+            _button(row, "삭제", lambda i=i: self._del_site(i)).pack(side="right")
+
+    def _add_site(self):
+        self.app._add_site()
+        self._reload_sites()
+
+    def _del_site(self, i):
+        self.app._del_site(i)
+        self._reload_sites()
 
     # ---- 3. 백업 ----
     def _section_backup(self):
@@ -969,11 +1005,7 @@ class App:
                          else tk.Frame(left, bg=CARD, width=250))
         self.site_box.pack(fill="both", expand=True, padx=4)
         self.new_name, self.new_url = tk.StringVar(), tk.StringVar()
-        _label(left, "이름", sub=True).pack(anchor="w", padx=12)
-        _entry(left, self.new_name, width=250).pack(padx=12, pady=(0, 4))
-        _label(left, "주소 (URL / RSS)", sub=True).pack(anchor="w", padx=12)
-        _entry(left, self.new_url, width=250).pack(padx=12, pady=(0, 6))
-        _button(left, "사이트 추가", self._add_site).pack(padx=12, pady=(0, 12), anchor="e")
+        _label(left, "추가·삭제: ⚙ 설정", sub=True).pack(anchor="w", padx=12, pady=(4, 12))
 
         right = self._mk_frame(self.body, fg_color="transparent")
         right.pack(side="left", fill="both", expand=True)
@@ -1027,6 +1059,10 @@ class App:
         self.tree.bind("<Double-1>", self._open_link)
         self.tree.bind("<Return>", self._open_link)
         self.tree.bind("<<TreeviewSelect>>", self._on_select)
+        self.menu = tk.Menu(self.tree, tearoff=0)
+        self.menu.add_command(label="원문 열기", command=self._open_link)
+        self.menu.add_command(label="링크 복사", command=self._copy_link)
+        self.tree.bind("<Button-3>", self._popup)
         self._render_sites()
 
     def _render_sites(self):
@@ -1047,7 +1083,6 @@ class App:
                                     selectcolor=FIELD, activebackground=CARD, activeforeground=TEXT,
                                     anchor="w")
             cb.pack(side="left", fill="x", expand=True)
-            _button(row, "삭제", lambda i=i: self._del_site(i)).pack(side="right")
 
     def _persist(self):
         save_local_data(self.data)
@@ -1175,6 +1210,19 @@ class App:
         else:
             self.d_img.configure(image="", text="이미지 없음", width=26, height=9)
 
+    def _popup(self, e):
+        iid = self.tree.identify_row(e.y)
+        if iid:
+            self.tree.selection_set(iid)
+            self.menu.tk_popup(e.x_root, e.y_root)
+
+    def _copy_link(self):
+        sel = self.tree.selection()
+        if sel:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(self.tree.set(sel[0], "link"))
+            self._set_status("링크를 복사했습니다")
+
     def _open_link(self, _event=None):
         sel = self.tree.selection()
         if sel:
@@ -1186,7 +1234,7 @@ class App:
         self.root.after(0, lambda: self.status.configure(text=text))
 
     def _open_settings(self):
-        SettingsWindow(self.root, self.config, self.sync, lambda: self._set_status("설정이 갱신되었습니다"))
+        SettingsWindow(self.root, self.config, self.sync, lambda: self._set_status("설정이 갱신되었습니다"), app=self)
 
     def _auto_sync(self):
         """시작 시 자동 호출: 데이터 동기화만 한다(자가 업데이트는 하지 않음)."""
