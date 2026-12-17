@@ -107,10 +107,13 @@ def download_gallery(gid, out, threads, gg):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("targets", nargs="+")
+    ap.add_argument("targets", nargs="*")
     ap.add_argument("-o", "--out", default="downloads")
     ap.add_argument("-t", "--threads", type=int, default=4)
     a = ap.parse_args()
+    if not a.targets:  # 더블클릭 실행 시 입력 받기
+        d = f"{SITE}/index-english.html?page=6747"
+        a.targets = [input(f"URL/ID [{d}]: ").strip() or d]
     ids = []
     for t in a.targets:
         ids += parse_ids(t)
@@ -120,6 +123,8 @@ def main():
             download_gallery(gid, a.out, a.threads, gg)
         except Exception as e:
             print(f"[{gid}] 실패: {e}", file=sys.stderr)
+    if len(sys.argv) == 1:
+        input("완료. Enter로 종료")
 
 
 if __name__ == "__main__":
