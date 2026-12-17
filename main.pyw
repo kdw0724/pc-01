@@ -27,13 +27,14 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import threading
 import urllib.error
 import urllib.request
 from pathlib import Path
 
 APP_TITLE = "PC Template"
-VERSION = "2.1.0"
+VERSION = "2.2.0"
 DEFAULT_REPO = "kdw0724/my-secrets"
 REPO_SLUG = Path(__file__).resolve().parent.name or "app"
 CONFIG_DIR = Path(os.environ.get("APPDATA", Path.home())) / "pc-template-apps" / REPO_SLUG
@@ -172,6 +173,11 @@ class GithubSync:
     def _read(self, owner_repo, path):
         j = self._request(owner_repo, path)
         return json.loads(base64.b64decode(j["content"]).decode("utf-8")), j["sha"]
+
+    def fetch_text(self, owner_repo, path):
+        """JSON이 아닌 원본 텍스트 파일(예: main.pyw)을 그대로 읽는다."""
+        j = self._request(owner_repo, path)
+        return base64.b64decode(j["content"]).decode("utf-8")
 
     def _write(self, owner_repo, path, data, message="sync from pc-template"):
         sha = None
@@ -447,7 +453,7 @@ class App:
             bar.pack(fill="x")
             ctk.CTkButton(
                 bar, text=f"v{VERSION} 🔄", width=100, fg_color="transparent",
-                command=self._auto_sync,
+                command=self._refresh,
             ).pack(side="left", padx=8, pady=8)
             ctk.CTkButton(bar, text="✕ 종료", width=80, command=self.root.destroy).pack(
                 side="right", padx=8, pady=8
@@ -462,7 +468,7 @@ class App:
         else:
             bar = tk.Frame(self.root, bg=BG, height=48)
             bar.pack(fill="x")
-            tk.Button(bar, text=f"v{VERSION} 🔄", command=self._auto_sync).pack(
+            tk.Button(bar, text=f"v{VERSION} 🔄", command=self._refresh).pack(
                 side="left", padx=8, pady=8
             )
             tk.Button(bar, text="✕ 종료", command=self.root.destroy).pack(
@@ -483,6 +489,7 @@ class App:
         SettingsWindow(self.root, self.config, self.sync, lambda: self._set_status("설정이 갱신되었습니다"))
 
     def _auto_sync(self):
+        """시작 시 자동 호출: 데이터 동기화만 한다(자가 업데이트는 하지 않음)."""
         if get_token(self.config):
             threading.Thread(target=self._sync_worker, daemon=True).start()
         else:
@@ -495,6 +502,34 @@ class App:
             self._set_status("동기화 완료")
         except Exception as e:
             self._set_status(f"동기화 실패: {e}")
+
+    def _refresh(self):
+        """상단바 새로고침(🔄) 버튼: 데이터 동기화 + GitHub 최신 main.pyw로 자가 업데이트 후 재시작."""
+        threading.Thread(target=self._refresh_worker, daemon=True).start()
+
+    def _refresh_worker(self):
+        self._set_status("동기화 중...")
+        try:
+            self.sync.sync_data({})
+        except Exception as e:
+            self._set_status(f"동기화 실패: {e}")
+        self._set_status("업데이트 확인 중...")
+        try:
+            owner_repo = f"kdw0724/{REPO_SLUG}"
+            latest_src = self.sync.fetch_text(owner_repo, "main.pyw")
+            if not latest_src.strip():
+                raise RuntimeError("빈 파일입니다")
+            current_path = Path(__file__).resolve()
+            current_path.write_text(latest_src, encoding="utf-8")
+            self._set_status("업데이트 완료 — 재시작합니다")
+            self.root.after(400, self._restart)
+        except Exception as e:
+            self._set_status(f"업데이트 실패: {e}")
+
+    def _restart(self):
+        subprocess.Popen([sys.executable, str(Path(__file__).resolve())])
+        self.root.destroy()
+        os._exit(0)
 
     def run(self):
         self.root.mainloop()
