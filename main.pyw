@@ -853,6 +853,12 @@ class App:
         self.root.title(f"{APP_TITLE} — {REPO_SLUG}")
         self.root.geometry("1100x780")
         self.data = load_local_data()
+        if "sites" not in self.data:
+            self.data["sites"] = [
+                {"name": "hitomi.la", "url": "https://hitomi.la/", "enabled": True},
+                {"name": "k-hentai.org", "url": "https://k-hentai.org/", "enabled": True},
+            ]
+            save_local_data(self.data)
         self._build_ui()
         self.root.after(200, self._auto_sync)
 
